@@ -189,6 +189,22 @@ async function main() {
     assert.ok(notifySrc.includes('NOTIFY_TIMEOUT_MS'))
   })
 
+  await check('SMTP: 缺配置时给出明确的车载缺失项', () => {
+    assert.ok(notifySrc.includes('邮箱通知缺少配置'), '应校验缺配置')
+    assert.ok(notifySrc.includes('MAIL_HOST') && notifySrc.includes('MAIL_TO'), '应列出缺失变量名')
+  })
+
+  await check('SMTP: 响应码 NaN 不再绕过失败判断', () => {
+    assert.ok(notifySrc.includes('Number.isNaN(code)'), '非标准响应行应跳过而非当成功')
+  })
+
+  await check('SMTP: 超时预算可配置且按阶段重置', () => {
+    assert.ok(notifySrc.includes('MAIL_TIMEOUT_MS'), '超时应可配置')
+    assert.ok(notifySrc.includes('resetTimer'), '每个阶段应重置计时')
+    // 旧的 15 秒硬编码总超时应已移除
+    assert.ok(!notifySrc.includes("}, 15000)"), '不应再有 15 秒硬编码 SMTP 超时')
+  })
+
   await check('utils: 非 JSON 响应保留原文且不重试', () => {
     assert.ok(utilsSrc.includes('noRetry'))
     assert.ok(utilsSrc.includes('本地 API 返回非 JSON'))

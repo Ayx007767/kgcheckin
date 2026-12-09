@@ -251,6 +251,19 @@ async function sendDiscord(title, content, webhookUrl) {
 function sendMailSMTP(title, content, cfg) {
   return new Promise((resolve, reject) => {
     const { host, port, user, pass, to } = cfg
+
+    // 入口校验：环境变量拼错/漏配时，原实现会用 "undefined" 去做 AUTH，
+    // 服务器返回 535 而错误信息只说「认证失败」，排查方向完全被带偏。
+    const missing = []
+    if (!host) missing.push('MAIL_HOST')
+    if (!user) missing.push('MAIL_USER')
+    if (!pass) missing.push('MAIL_PASS')
+    if (!to) missing.push('MAIL_TO')
+    if (missing.length > 0) {
+      reject(new Error(`邮箱通知缺少配置: ${missing.join(', ')}`))
+      return
+    }
+
     const from = user
     const subject = `=?UTF-8?B?${Buffer.from(title).toString('base64')}?=`
     const date = new Date().toUTCString()
@@ -313,7 +326,10 @@ function sendMailSMTP(title, content, cfg) {
     }
 
     function processData(line) {
-      const code = parseInt(line.slice(0, 3), 10)
+      // 空行/非标准响应要跳过：原来直接 slice 成 NaN，
+      // NaN 会绕过 code>=400 的失败判断，可能把错误当成功。
+      const code = parseInt(String(line).slice(0, 3), 10)
+      if (Number.isNaN(code)) return
 
       if (code >= 400) {
         socket.destroy()
@@ -322,7 +338,7 @@ function sendMailSMTP(title, content, cfg) {
       }
 
       // 等待多行响应结束（中间行以 "code-" 开头，最后一行以 "code " 开头）
-      if (line[3] === '-') return
+      if (String(line)[3] === '-') return
 
       switch (state) {
         case 'GREETING':
@@ -390,15 +406,24 @@ function sendMailSMTP(title, content, cfg) {
         if (idx === -1) break
         const line = buffer.slice(0, idx)
         buffer = buffer.slice(idx + 2)
+        resetTimer() // 每收到一次服务器响应就重置预算
         processData(line)
       }
     }
 
-    // 超时保护
-    timer = setTimeout(() => {
-      if (socket) socket.destroy()
-      finish(false, new Error('SMTP 超时'))
-    }, 15000)
+    // 超时保护：原来整段会话只有 15 秒，且从建立连接起就开始计时，
+    // 而 TLS 握手 + EHLO + AUTH LOGIN + 60 秒级 DATA 传输通常会超过这个值，
+    // 结果是「邮件其实发出去了，却报 SMTP 超时」。改为可配置的 45 秒总预算，
+    // 并在每个阶段收到响应时重置，避免正常慢速被误判。
+    const TOTAL_TIMEOUT_MS = Number(process.env.MAIL_TIMEOUT_MS) || 45000
+    function resetTimer() {
+      clearTimeout(timer)
+      timer = setTimeout(() => {
+        if (socket) socket.destroy()
+        finish(false, new Error(`SMTP 超时（${TOTAL_TIMEOUT_MS}ms 内未完成）`))
+      }, TOTAL_TIMEOUT_MS)
+    }
+    resetTimer()
 
     if (useSTARTTLS) {
       // STARTTLS：先明文连接
