@@ -4,7 +4,7 @@
  */
 
 import { printBlue, printGreen, printRed, printYellow } from './colorOut.js'
-import { hasSecretWriteToken, setRepoSecret } from './githubSecrets.js'
+import { assertSecretWriteAccess, hasSecretWriteToken, setRepoSecret } from './githubSecrets.js'
 import { maskIdentifier, sanitizeForLog, shouldPrintSensitiveValue } from './safeLog.js'
 
 /**
@@ -28,7 +28,14 @@ function upsertUser(userinfo, loginUser, append) {
 
 /**
  * 保存 userinfo 到 GitHub Secret，失败时降级为日志输出
+ *
+ * 关键行为：写入失败会抛出异常让整个流程失败。
+ * 原实现在写入失败时只打印一行红字然后返回成功，导致工作流显示「登录成功」
+ * 但新 token 根本没进 secret，用户以为登录好了，实际下次签到仍用旧的失效
+ * token —— 表现为连续多日签到失败却毫无显眼报错。写入失败必须让流程失败。
+ *
  * @param {Array} userinfo - 用户信息数组
+ * @throws {Error} secret 写入失败时抛出
  */
 function saveUserinfo(userinfo) {
   if (!userinfo.length) return
@@ -37,16 +44,23 @@ function saveUserinfo(userinfo) {
 
   if (hasSecretWriteToken()) {
     try {
+      // 先校验 PAT 能否写入本仓库，避免到 set 阶段才报一个含糊的 401
+      assertSecretWriteAccess()
       setRepoSecret('USERINFO', userinfoJSON)
       printGreen('secret <USERINFO> 更改成功')
     } catch (error) {
       printRed('自动写入 secret <USERINFO> 出错')
       console.dir(sanitizeForLog({ message: error.message }), { depth: null })
       printUserinfoFallback(userinfoJSON)
+      throw error
     }
   } else {
     printYellow('PAT/GH_TOKEN 未配置，无法自动写入 secret <USERINFO>')
     printUserinfoFallback(userinfoJSON)
+    throw new Error(
+      'PAT/GH_TOKEN 未配置，登录信息未能保存。请在仓库 Settings → Secrets and variables ' +
+      '→ Actions 中添加 PAT（对本仓库有 Secrets:write 权限）后重新登录。'
+    )
   }
 }
 
