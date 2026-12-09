@@ -142,17 +142,21 @@ function resolveNumber() {
  * step 结束后 Release 直链即可使用，用户浏览器打开直接扫码。
  */
 async function genMode() {
-  // 预检：在生成二维码之前先确认 PAT 真能写入 Actions Secret。
-  // 否则用户扫完码才发现 token 没落库（本次故障的直接原因：仓库 PAT 已失效，
-  // 扫码显示「登录成功」但新 token 根本没写进 USERINFO，下次签到继续用旧 token）。
-  try {
-    assertSecretWriteAccess()
-    printGreen('PAT 校验通过，具备 secret 写入权限')
-  } catch (e) {
-    printRed('PAT 校验失败，已中止生成二维码：')
-    console.dir(sanitizeForLog({ message: e.message }), { depth: null })
-    appendSummary(`## ❌ PAT 校验失败\n\n无法写入 secret \`USERINFO\`，已中止二维码生成。\n\n\`\`\`\n${e.message}\n\`\`\``)
-    throw e
+  // 预检：若本步骤注入了 PAT，先确认它真能写入 Actions Secret。
+  // 注意：workflow 里 PAT 只注入了「等待扫码登录」步骤，生成二维码这一步通常没有，
+  // 所以这里只在拿到 PAT 时才校验，真正的强制校验放在 waitMode（扫码确认写 secret 之前）。
+  if (process.env.PAT || process.env.GH_TOKEN) {
+    try {
+      assertSecretWriteAccess()
+      printGreen('PAT 校验通过，具备 secret 写入权限')
+    } catch (e) {
+      printRed('PAT 校验失败，已中止生成二维码：')
+      console.dir(sanitizeForLog({ message: e.message }), { depth: null })
+      appendSummary(`## ❌ PAT 校验失败\n\n无法写入 secret \`USERINFO\`，已中止二维码生成。\n\n\`\`\`\n${e.message}\n\`\`\``)
+      throw e
+    }
+  } else {
+    printYellow('本步骤未注入 PAT，secret 写入权限将在扫码确认环节校验')
   }
 
   const api = startService()
@@ -229,6 +233,19 @@ async function genMode() {
  * 模式二：读取已生成的二维码密钥，轮询等待用户扫码确认
  */
 async function waitMode() {
+  // 强制预检：PAT 必须能写入 Actions Secret，否则扫码换来的新 token 落不了库，
+  // 流程却显示「登录成功」——这正是本次连续 17 天签到失败的根因。
+  // 在开始轮询扫码之前就失败，避免用户白扫一次码。
+  try {
+    assertSecretWriteAccess()
+    printGreen('PAT 校验通过，具备 secret 写入权限')
+  } catch (e) {
+    printRed('PAT 校验失败，已中止扫码登录：')
+    console.dir(sanitizeForLog({ message: e.message }), { depth: null })
+    appendSummary(`## ❌ PAT 校验失败\n\n无法写入 secret \`USERINFO\`，已中止扫码登录。\n\n\`\`\`\n${e.message}\n\`\`\``)
+    throw e
+  }
+
   const api = startService()
   try {
     await waitForApi()

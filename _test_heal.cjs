@@ -100,11 +100,13 @@ async function main() {
     assert.ok(gs.includes('actions/secrets/public-key'), '应调用 public-key 校验端点')
   })
 
-  await check('场景7: 二维码登录在生成二维码前做 PAT 预检', () => {
+  await check('场景7: 二维码登录在扫码轮询前做 PAT 预检', () => {
     const qr = fs.readFileSync(path.join(ROOT, 'qrcodeLogin.js'), 'utf8')
     assert.ok(qr.includes('assertSecretWriteAccess'), 'qrcodeLogin 应做 PAT 预检')
-    assert.ok(qr.indexOf('assertSecretWriteAccess()') < qr.indexOf('startService()'),
-      '预检应早于启动 API 服务/生成二维码')
+    const waitIdx = qr.indexOf('async function waitMode')
+    const preIdx = qr.indexOf('assertSecretWriteAccess()', waitIdx)
+    const pollIdx = qr.indexOf('/login/qr/check', waitIdx)
+    assert.ok(preIdx > waitIdx && preIdx < pollIdx, 'waitMode 的预检应在轮询扫码之前')
     const pl = fs.readFileSync(path.join(ROOT, 'phoneLogin.js'), 'utf8')
     assert.ok(pl.includes('assertSecretWriteAccess'), 'phoneLogin 也应做 PAT 预检')
   })
