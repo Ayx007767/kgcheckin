@@ -65,11 +65,16 @@ function close_api(api) {
 
 /**
  * 发送请求到本地 api 服务（带超时 + 重试）
- * 超时 10 秒，失败后指数退避重试最多 3 次
+ *
+ * 注意错误分类：本地服务把「业务失败」也以 HTTP 502 + JSON 返回（见 api/server.js），
+ * 所以 502 不等于传输失败。只有连接/解析类错误才值得重试。
+ * 原实现 `return await resp.json()` 在 body 是 HTML（上游网关错误页）时抛
+ * SyntaxError，被当成传输错误重试 3 次，且最终抛出的信息只剩 "Unexpected token '<'"，
+ * 真正的错误原因（上游返回的那句话）被丢弃。
  */
 async function send(path, method, headers) {
   const MAX_RETRIES = 3
-  const TIMEOUT_MS = 10000
+  const TIMEOUT_MS = 15000
   let lastError
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
@@ -82,10 +87,20 @@ async function send(path, method, headers) {
         signal: controller.signal,
       })
       clearTimeout(timer)
-      return await resp.json()
+      const text = await resp.text()
+      try {
+        return JSON.parse(text)
+      } catch {
+        // 非 JSON 响应：保留原文片段，且不重试（重试也只会拿到同样的错误页）
+        const snippet = text.replace(/\s+/g, ' ').slice(0, 300)
+        const err = new Error(`本地 API 返回非 JSON（HTTP ${resp.status}）: ${snippet}`)
+        err.noRetry = true
+        throw err
+      }
     } catch (err) {
       clearTimeout(timer)
       lastError = err
+      if (err && err.noRetry) break
       if (attempt < MAX_RETRIES - 1) {
         const waitMs = 1000 * Math.pow(2, attempt) // 1s, 2s, 4s
         console.log(`[send] 第 ${attempt + 1} 次请求失败，${waitMs}ms 后重试: ${err.message}`)

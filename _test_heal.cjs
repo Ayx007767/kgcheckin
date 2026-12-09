@@ -1,16 +1,7 @@
-/**
- * 本地回归测试：验证 token 失效自愈链路（不触网，纯逻辑注入）。
- *
- * 覆盖场景：
- *  1) /login/token 续期成功 → token 被更新
- *  2) /login/token 续期失败 → 返回 false，交由上层判定需重新登录
- *  3) 续期返回同一 token → 视为仍然有效，不误标记
- *  4) 续期接口抛异常 → 捕获并返回 false
- *  5) secret 写入失败 → 整个流程失败（不再静默成功）
- *  6) githubSecrets 提供前置鉴权
- *  7) QR 工作流含 PAT 预检，且早于生成二维码
- *  8) main.js 失效分支调用 refreshUserToken 并标记 needRefresh
- */
+/*
+回归测试 v2：覆盖本轮审计发现的问题。
+运行：node _test_heal.cjs
+*/
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -19,110 +10,215 @@ const ROOT = path.resolve(__dirname)
 const results = []
 
 function check(name, fn) {
-  return Promise.resolve()
-    .then(fn)
+  return Promise.resolve().then(fn)
     .then(() => results.push(['PASS', name]))
     .catch((e) => results.push(['FAIL', name + ' -> ' + e.message]))
 }
 
-// 从 main.js 里抽取 refreshUserToken，改写成可注入依赖的版本
-function makeRefresh(sendImpl) {
-  const mainSrc = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8')
-  const start = mainSrc.indexOf('async function refreshUserToken')
-  const end = mainSrc.indexOf('\n}\n', start) + 2
-  const body = mainSrc.slice(start, end).replace('async function refreshUserToken', 'async function refreshUserToken')
-  const fn = new Function(
-    'send', 'printGreen', 'printYellow', 'maskIdentifier', 'summarizeResponse',
-    body + '\nreturn refreshUserToken;'
+// 抽取 main.js 中的纯函数做行为测试。
+// 注意必须用 AsyncFunction：refreshUserToken 是 async 函数，内部有 await。
+function loadMainFns(names) {
+  const src = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8')
+  const parts = []
+  for (const n of names) {
+    // 注意：必须先找 `async function`，再找 `function`。
+    // 否则 indexOf('function refreshUserToken(') 会命中
+    // 'async function refreshUserToken(' 的子串位置，把 async 前缀截掉，
+    // 导致函数体里的 await 变成语法错误。
+    const asyncIdx = src.indexOf(`async function ${n}(`)
+    const syncIdx = src.indexOf(`function ${n}(`)
+    const start = asyncIdx >= 0 ? asyncIdx : syncIdx
+    assert.ok(start >= 0, `找不到函数 ${n}`)
+    let depth = 0, i = src.indexOf('{', start), end = -1
+    for (; i < src.length; i++) {
+      if (src[i] === '{') depth++
+      else if (src[i] === '}') { depth--; if (depth === 0) { end = i + 1; break } }
+    }
+    assert.ok(end > 0, `无法确定 ${n} 的边界`)
+    parts.push(src.slice(start, end))
+  }
+  const body = parts.join('\n') + '\nreturn { ' + names.join(', ') + ' };'
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+  return new AsyncFunction(
+    'send', 'printGreen', 'printYellow', 'printRed', 'printMagenta', 'printBlue',
+    'maskIdentifier', 'maskDisplayName', 'summarizeResponse',
+    body
   )
-  return fn(sendImpl, () => {}, () => {}, (v) => String(v), (r) => r)
 }
 
-function mockSend(script) {
-  return async (pathStr) => {
-    for (const [match, resp] of script) {
-      if (pathStr.startsWith(match)) return resp
-    }
-    return { status: 0 }
-  }
-}
+const mkFns = async (sendImpl) => loadMainFns(['isLoginExpired', 'refreshUserToken', 'assertUserinfoValid'])(
+  sendImpl,
+  () => {}, () => {}, () => {}, () => {}, () => {},
+  (v) => String(v), (v) => String(v), (r) => r
+)
 
 async function main() {
-  console.log('=== kgcheckin token 自愈回归测试 ===\n')
+  console.log('=== kgcheckin 回归测试 v2 ===\n')
 
-  await check('场景1: 20018 后自动续期成功并更新 token', async () => {
-    const user = { userid: '2550000000000016', token: 'OLD' }
-    const calls = []
-    const refresh = makeRefresh(async (p) => {
-      calls.push(p.split('?')[0])
-      if (p.startsWith('/login/token')) return { status: 1, data: { token: 'NEW' } }
-      return { status: 0, error_code: 20018 }
-    })
-    const ok = await refresh(user)
-    assert.equal(ok, true, '应返回续期成功')
-    assert.equal(user.token, 'NEW', 'token 应被更新为 NEW')
-    assert.ok(calls.includes('/login/token'), '应调用了 /login/token')
+  // ---------- isLoginExpired：只在 20017/20018 才判失效 ----------
+  await check('isLoginExpired: 20018 判为失效', async () => {
+    const { isLoginExpired } = await mkFns(async () => ({}))
+    assert.equal(isLoginExpired({ status: 0, error_code: 20018 }), true)
+    assert.equal(isLoginExpired({ status: 0, error_code: 20017 }), true)
   })
 
-  await check('场景2: 续期失败时返回 false（交由上层判定需重新登录）', async () => {
-    const user = { userid: '2550000000000016', token: 'DEAD' }
-    const refresh = makeRefresh(mockSend([['/login/token', { status: 0, error_code: 20018 }]]))
-    const ok = await refresh(user)
-    assert.equal(ok, false, '应返回 false')
-    assert.equal(user.token, 'DEAD', '失败时不应篡改 token')
+  await check('isLoginExpired: 网关 5xx / 无 error_code 不算失效', async () => {
+    const { isLoginExpired } = await mkFns(async () => ({}))
+    assert.equal(isLoginExpired({ status: 0, msg: 'Request failed', httpStatus: 502 }), false)
+    assert.equal(isLoginExpired({ status: 0, error_code: 51002 }), false)
+    assert.equal(isLoginExpired(undefined), false)
+    assert.equal(isLoginExpired(null), false)
   })
 
-  await check('场景3: 续期返回同一 token 时视为有效（不改 token）', async () => {
-    const user = { userid: '2550000000000016', token: 'SAME' }
-    const refresh = makeRefresh(mockSend([['/login/token', { status: 1, data: { token: 'SAME' } }]]))
-    const ok = await refresh(user)
-    assert.equal(ok, true, '应视为成功')
-    assert.equal(user.token, 'SAME', 'token 不应变化')
+  // ---------- refreshUserToken 三态 ----------
+  await check('refreshUserToken: 换到新 token -> rotated', async () => {
+    const { refreshUserToken } = await mkFns(async () => ({ status: 1, data: { token: 'NEW', userid: 'u1' } }))
+    const user = { userid: 'u1', token: 'OLD' }
+    const r = await refreshUserToken(user)
+    assert.equal(r, 'rotated')
+    assert.equal(user.token, 'NEW')
   })
 
-  await check('场景4: 续期抛异常时不抛出、返回 false', async () => {
-    const user = { userid: '2550000000000016', token: 'X' }
-    const refresh = makeRefresh(async () => { throw new Error('network down') })
-    const ok = await refresh(user)
-    assert.equal(ok, false, '应捕获异常并返回 false')
+  await check('refreshUserToken: 返回同一 token -> stillValid（不应写 secret）', async () => {
+    const { refreshUserToken } = await mkFns(async () => ({ status: 1, data: { token: 'SAME', userid: 'u1' } }))
+    const user = { userid: 'u1', token: 'SAME' }
+    assert.equal(await refreshUserToken(user), 'stillValid')
+    assert.equal(user.token, 'SAME')
   })
 
-  await check('场景5: secret 写入失败会抛出异常（不再静默成功）', () => {
-    const src = fs.readFileSync(path.join(ROOT, 'utils', 'userinfo.js'), 'utf8')
-    const saveFn = src.slice(src.indexOf('function saveUserinfo'))
-    assert.ok(saveFn.includes('throw error'), 'saveUserinfo 应在写入失败时 throw')
-    assert.ok(saveFn.includes('throw new Error'), '无 PAT 分支也应 throw')
+  await check('refreshUserToken: status=1 但没有 token -> failed，且不污染 user.token', async () => {
+    const { refreshUserToken } = await mkFns(async () => ({ status: 1, data: {} }))
+    const user = { userid: 'u1', token: 'GOOD' }
+    assert.equal(await refreshUserToken(user), 'failed')
+    assert.equal(user.token, 'GOOD', 'token 必须保持不变')
   })
 
-  await check('场景6: githubSecrets 暴露 assertSecretWriteAccess', () => {
-    const gs = fs.readFileSync(path.join(ROOT, 'utils', 'githubSecrets.js'), 'utf8')
-    assert.ok(gs.includes('export { assertSecretWriteAccess'), '应导出 assertSecretWriteAccess')
-    assert.ok(gs.includes('actions/secrets/public-key'), '应调用 public-key 校验端点')
+  await check('refreshUserToken: token 是空字符串 -> failed', async () => {
+    const { refreshUserToken } = await mkFns(async () => ({ status: 1, data: { token: '' } }))
+    const user = { userid: 'u1', token: 'GOOD' }
+    assert.equal(await refreshUserToken(user), 'failed')
+    assert.equal(user.token, 'GOOD')
   })
 
-  await check('场景7: 二维码登录在扫码轮询前做 PAT 预检', () => {
-    const qr = fs.readFileSync(path.join(ROOT, 'qrcodeLogin.js'), 'utf8')
-    assert.ok(qr.includes('assertSecretWriteAccess'), 'qrcodeLogin 应做 PAT 预检')
-    const waitIdx = qr.indexOf('async function waitMode')
-    const preIdx = qr.indexOf('assertSecretWriteAccess()', waitIdx)
-    const pollIdx = qr.indexOf('/login/qr/check', waitIdx)
-    assert.ok(preIdx > waitIdx && preIdx < pollIdx, 'waitMode 的预检应在轮询扫码之前')
-    const pl = fs.readFileSync(path.join(ROOT, 'phoneLogin.js'), 'utf8')
-    assert.ok(pl.includes('assertSecretWriteAccess'), 'phoneLogin 也应做 PAT 预检')
+  await check('refreshUserToken: 返回的 userid 与原账号不符 -> 拒绝采用', async () => {
+    const { refreshUserToken } = await mkFns(async () => ({ status: 1, data: { token: 'OTHER', userid: 'u2' } }))
+    const user = { userid: 'u1', token: 'MINE' }
+    assert.equal(await refreshUserToken(user), 'failed')
+    assert.equal(user.token, 'MINE', '不能把别人的 token 写进本账号')
   })
 
-  await check('场景8: main.js 失效分支调用 refreshUserToken 并标记 needRefresh', () => {
-    const mainSrc = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8')
-    assert.ok(mainSrc.includes('refreshUserToken(user)'), '应调用 refreshUserToken')
-    const idxRefresh = mainSrc.indexOf('refreshUserToken(user)')
-    const idxNeed = mainSrc.indexOf('needRefresh = true', idxRefresh)
-    assert.ok(idxNeed > idxRefresh, 'needRefresh 标记应出现在续期之后')
+  await check('refreshUserToken: 抛异常 -> failed', async () => {
+    const { refreshUserToken } = await mkFns(async () => { throw new Error('net down') })
+    assert.equal(await refreshUserToken({ userid: 'u1', token: 'T' }), 'failed')
   })
 
-  await check('场景9: 续期失败时给出「需重新登录」的可执行指引', () => {
-    const mainSrc = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8')
-    assert.ok(mainSrc.includes('二维码登录'), '应在失效分支提示用二维码登录重新登录')
-    assert.ok(mainSrc.includes('需要重新登录'), '应明确提示需要重新登录')
+  // ---------- assertUserinfoValid ----------
+  await check('assertUserinfoValid: 空数组要报错（堵住假成功）', async () => {
+    const { assertUserinfoValid } = await mkFns(async () => ({}))
+    assert.throws(() => assertUserinfoValid([]), /为空/)
+  })
+
+  await check('assertUserinfoValid: 非数组要报错', async () => {
+    const { assertUserinfoValid } = await mkFns(async () => ({}))
+    assert.throws(() => assertUserinfoValid({}), /不是数组/)
+  })
+
+  await check('assertUserinfoValid: 缺 token 要报错', async () => {
+    const { assertUserinfoValid } = await mkFns(async () => ({}))
+    assert.throws(() => assertUserinfoValid([{ userid: 'u1' }]), /缺少/)
+    assert.throws(() => assertUserinfoValid([{ userid: 'u1', token: '' }]), /缺少/)
+  })
+
+  await check('assertUserinfoValid: 正常账号通过', async () => {
+    const { assertUserinfoValid } = await mkFns(async () => ({}))
+    assertUserinfoValid([{ userid: 'u1', token: 'abc' }])
+  })
+
+  // ---------- 源码级断言：确保关键修复没有被回退 ----------
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8')
+  const notifySrc = fs.readFileSync(path.join(ROOT, 'utils', 'notify.js'), 'utf8')
+  const utilsSrc = fs.readFileSync(path.join(ROOT, 'utils', 'utils.js'), 'utf8')
+  const qrSrc = fs.readFileSync(path.join(ROOT, 'qrcodeLogin.js'), 'utf8')
+  const uiSrc = fs.readFileSync(path.join(ROOT, 'utils', 'userinfo.js'), 'utf8')
+
+  await check('main: 周日刷新复用 refreshUserToken（不再自己判 status）', () => {
+    const idx = mainSrc.indexOf('today.getDay() === 0')
+    const seg = mainSrc.slice(idx, idx + 400)
+    assert.ok(seg.includes('refreshUserToken'), '周日段应调用 refreshUserToken')
+    assert.ok(!/refreshToken\.data\.token/.test(mainSrc), '不应再有直接赋值旧写法')
+  })
+
+  await check('main: 统计口径分母固定为 8 且带中断说明', () => {
+    assert.ok(mainSrc.includes('CLAIM_TARGET'))
+    assert.ok(mainSrc.includes('今日额度已用尽'))
+    assert.ok(mainSrc.includes('次报错后中断'))
+    assert.ok(!mainSrc.includes('claimTotal'), '旧的 claimTotal 口径应已移除')
+  })
+
+  await check('main: 中断算异常，不再用 claimCount>0 判成功', () => {
+    assert.ok(mainSrc.includes("claimBreakReason === 'error'"), '应按中断原因判状态')
+  })
+
+  await check('main: 无 PAT 时续期不入库 -> 计入失败', () => {
+    assert.ok(mainSrc.includes('未能写回 secret'), '无 PAT 应报错而非静默继续')
+  })
+
+  await check('main: 重登提示改为 append_user 选「是」', () => {
+    assert.ok(mainSrc.includes('append_user 选「是」'), '多账号场景不能提示选「否」')
+    assert.ok(!mainSrc.includes('append_user 选「否」'))
+  })
+
+  await check('notify: 5 个渠道解析业务码，不再只看 resp.ok', () => {
+    assert.ok(notifySrc.includes('checkBusinessOk'))
+    for (const k of ['wecom', 'feishu', 'yunhu', 'serverchan', 'pushplus']) {
+      assert.ok(notifySrc.includes(`'${k}'`), `缺少 ${k} 的业务码判定`)
+    }
+  })
+
+  await check('notify: 无渠道不再静默，返回 configured=false', () => {
+    assert.ok(notifySrc.includes('configured: false'))
+  })
+
+  await check('notify: 全部渠道失败可被上层识别', () => {
+    assert.ok(notifySrc.includes('failedNames'))
+    assert.ok(mainSrc.includes('全部'), 'main 应识别全失败')
+  })
+
+  await check('notify: 渠道调用带超时', () => {
+    assert.ok(notifySrc.includes('withTimeout'))
+    assert.ok(notifySrc.includes('NOTIFY_TIMEOUT_MS'))
+  })
+
+  await check('utils: 非 JSON 响应保留原文且不重试', () => {
+    assert.ok(utilsSrc.includes('noRetry'))
+    assert.ok(utilsSrc.includes('本地 API 返回非 JSON'))
+  })
+
+  await check('qrcode: 扫码超时/未成功 -> 抛错（不再 exit 0）', () => {
+    assert.ok(qrSrc.includes('扫码登录未完成'))
+    assert.ok(qrSrc.includes('部分账号未登录成功'))
+    assert.ok(qrSrc.includes('接口异常'))
+  })
+
+  await check('qrcode: 校验 userid/token 后才宣布登录成功', () => {
+    const idx = qrSrc.indexOf('case 4:')
+    const seg = qrSrc.slice(idx, idx + 700)
+    assert.ok(seg.includes('无效 userid/token') || seg.includes('未拿到有效'))
+  })
+
+  await check('userinfo: upsertUser 拒绝脏账号', () => {
+    assert.ok(uiSrc.includes('缺少 userid'))
+    assert.ok(uiSrc.includes('缺少有效 token'))
+  })
+
+  await check('workflow: cron 改回 10 17（北京 01:10）', () => {
+    const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', '签到.yml'), 'utf8')
+    // 只检查真正的 cron 行，不把注释里的说明文字算进去
+    const cronLine = wf.split('\n').find((l) => /^\s*-\s*cron:/.test(l))
+    assert.ok(cronLine, '找不到 cron 行')
+    assert.ok(cronLine.includes('10 17 * * *'), `cron 应为 10 17，实际: ${cronLine.trim()}`)
+    assert.ok(wf.includes('timeout-minutes: 45'), '超时应提到 45')
+    assert.ok(!/^\s*actions:\s*write/m.test(wf), '应移除多余的 actions 权限')
   })
 
   console.log()

@@ -277,6 +277,8 @@ async function waitMode() {
       printMagenta(`\n正在等待第 ${n + 1}/${number} 个账号扫码登录...`)
       let loggedIn = false
       let expireFlag = false
+      let apiError = false
+      let apiErrorCount = 0
       for (let i = 0; i < 30; i++) {
         const timestrap = Date.now();
         const res = await send(`/login/qr/check?key=${qrcode}&timestrap=${timestrap}`, "GET", {})
@@ -293,15 +295,35 @@ async function waitMode() {
             // 二维码未确认，请点击确认登录
             break
           case 4:
-            printGreen("登录成功！")
-            upsertUser(userinfo, { userid: res.data.userid, token: res.data.token }, APPEND_USER == "是")
-            loggedIn = true
-            break
+            {
+              // 先校验 token/userid 确实拿到，再宣布成功。
+              // 原实现直接就打印「登录成功」，若字段缺失会往 secret 里写入
+              // {userid: undefined, token: undefined} 这种脏账号，下次签到必 20018。
+              const u = res.data.userid
+              const t = res.data.token
+              if (!u || typeof t !== 'string' || t.length === 0) {
+                printRed('扫码已确认，但未拿到有效 userid/token')
+                console.dir(summarizeResponse(res), { depth: null })
+                apiError = true
+                break
+              }
+              upsertUser(userinfo, { userid: u, token: t }, APPEND_USER == "是")
+              printGreen("登录成功！")
+              loggedIn = true
+              break
+            }
           default:
             printRed("请求出错")
             console.dir(summarizeResponse(res), { depth: null })
+            apiErrorCount++
+            // 连续多次接口异常说明是接口/PAT/网关问题，不是「用户没扫码」，
+            // 继续空等到 30 次只会把故障误诊成超时。
+            if (apiErrorCount >= 5) {
+              printRed(`连续 ${apiErrorCount} 次接口异常，提前中止`)
+              apiError = true
+            }
         }
-        if (loggedIn || expireFlag) {
+        if (loggedIn || expireFlag || apiError) {
           break
         }
         if (i === 29) {
@@ -312,7 +334,7 @@ async function waitMode() {
       }
       results.push({
         index: n + 1,
-        status: loggedIn ? '✅ 登录成功' : (expireFlag ? '❌ 二维码过期' : '❌ 等待超时')
+        status: loggedIn ? '✅ 登录成功' : (apiError ? '❌ 接口异常' : (expireFlag ? '❌ 二维码过期' : '❌ 等待超时'))
       })
     }
     saveUserinfo(userinfo)
@@ -320,6 +342,21 @@ async function waitMode() {
     // 写入扫码结果到 Summary
     const resultLines = results.map(r => `- 账号 ${r.index}/${number}：${r.status}`).join('\n')
     appendSummary(`### 扫码结果\n\n${resultLines}`)
+
+    // 终局判定：原实现无论是否登录成功都 resolve，导致 workflow 显示绿勾，
+    // 用户以为「登录好了，只是我扫晚了」，实际 token 一个都没写进 secret。
+    const okCount = results.filter(r => r.status === '✅ 登录成功').length
+    if (okCount === 0) {
+      const detail = results.map(r => `账号 ${r.index}: ${r.status}`).join('；')
+      printRed(`扫码登录未完成（${detail}），secret 未更新`)
+      appendSummary(`## ❌ 扫码登录未完成\n\n${detail}\n\nsecret \`USERINFO\` 未更新。`)
+      throw new Error(`扫码登录未完成：${detail}`)
+    }
+    if (okCount < results.length) {
+      const partial = results.filter(r => r.status !== '✅ 登录成功').map(r => `账号 ${r.index}: ${r.status}`).join('；')
+      appendSummary(`## ⚠️ 部分账号未登录成功\n\n${partial}`)
+      throw new Error(`部分账号未登录成功：${partial}`)
+    }
   } finally {
     close_api(api)
   }

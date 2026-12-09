@@ -14,6 +14,14 @@ import { maskIdentifier, sanitizeForLog, shouldPrintSensitiveValue } from './saf
  * @param {boolean} append - 是否追加模式（已存在则更新，否则添加）
  */
 function upsertUser(userinfo, loginUser, append) {
+  // 校验：userid/token 任一缺失都会写出脏账号，
+  // 后续 'token=' + undefined 必然 20018，且 JSON 序列化会丢掉 token 键。
+  if (!loginUser || !loginUser.userid) {
+    throw new Error('登录结果缺少 userid，已中止保存')
+  }
+  if (typeof loginUser.token !== 'string' || loginUser.token.length === 0) {
+    throw new Error('登录结果缺少有效 token，已中止保存')
+  }
   if (append) {
     for (const user of userinfo) {
       if (user.userid == loginUser.userid) {
@@ -38,7 +46,10 @@ function upsertUser(userinfo, loginUser, append) {
  * @throws {Error} secret 写入失败时抛出
  */
 function saveUserinfo(userinfo) {
-  if (!userinfo.length) return
+  if (!userinfo.length) {
+    printYellow('本次没有账号需要保存（未成功登录任何账号）')
+    return
+  }
 
   const userinfoJSON = JSON.stringify(userinfo)
 

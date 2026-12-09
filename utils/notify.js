@@ -25,6 +25,87 @@ import { printGreen, printRed, printYellow } from './colorOut.js'
 /*  各渠道发送实现                                                      */
 /* ------------------------------------------------------------------ */
 
+// 所有渠道统一加超时：某个渠道挂住会拖住整个通知阶段，
+// 进而把真正的错误退出码一起吞掉（通知在抛错之前发送）。
+const NOTIFY_TIMEOUT_MS = 15000
+
+function withTimeout(promise) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`超时 ${NOTIFY_TIMEOUT_MS}ms`)), NOTIFY_TIMEOUT_MS)
+    ),
+  ])
+}
+
+/**
+ * 判断「HTTP 200 但业务失败」的响应。
+ *
+ * 企业微信/飞书/云湖/Server酱/PushPlus 在 key 无效、关键词不匹配等情况下
+ * 仍然返回 HTTP 200，业务码放在响应体里。原实现直接 `return resp.ok`，
+ * 于是「发送成功」是假的——用户以为收到告警，实际一条没发出去。
+ *
+ * @param {'wecom'|'feishu'|'yunhu'|'serverchan'|'pushplus'} kind
+ * @param {any} data 解析后的响应体
+ * @param {Response} resp
+ * @returns {boolean}
+ */
+function checkBusinessOk(kind, data, resp) {
+  if (!resp.ok) return false
+  if (!data || typeof data !== 'object') {
+    // 无法解析响应体：只有 HTTP 200 而没有业务码时不强判失败
+    return resp.ok
+  }
+  switch (kind) {
+    case 'wecom':
+      // {"errcode":0,"errmsg":"ok"}
+      if (data.errcode !== undefined) {
+        if (data.errcode !== 0) printRed(`企业微信业务失败: ${data.errmsg || data.errcode}`)
+        return data.errcode === 0
+      }
+      return true
+    case 'feishu':
+      // 新格式 {"code":0,...}；旧格式 {"StatusCode":0,...}
+      if (data.code !== undefined) {
+        if (data.code !== 0) printRed(`飞书业务失败: ${data.msg || data.code}`)
+        return data.code === 0
+      }
+      if (data.StatusCode !== undefined) return data.StatusCode === 0
+      return true
+    case 'yunhu':
+      if (data.code !== undefined) {
+        if (data.code !== 0) printRed(`云湖业务失败: ${data.msg || data.code}`)
+        return data.code === 0
+      }
+      return true
+    case 'serverchan':
+      // {"code":0,...}
+      if (data.code !== undefined) {
+        if (data.code !== 0) printRed(`Server酱业务失败: ${data.message || data.code}`)
+        return data.code === 0
+      }
+      return true
+    case 'pushplus':
+      // {"code":200,...}
+      if (data.code !== undefined) {
+        if (data.code !== 200) printRed(`PushPlus业务失败: ${data.msg || data.code}`)
+        return data.code === 200
+      }
+      return true
+    default:
+      return true
+  }
+}
+
+/** 安全解析响应体（非 JSON 时返回 null，不抛错） */
+async function readJson(resp) {
+  try {
+    return await resp.json()
+  } catch {
+    return null
+  }
+}
+
 // 1. 企业微信机器人
 async function sendWeCom(title, content, key) {
   const url = `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${key}`
@@ -36,7 +117,7 @@ async function sendWeCom(title, content, key) {
       text: { content: `${title}\n\n${content}` },
     }),
   })
-  return resp.ok
+  return checkBusinessOk('wecom', await readJson(resp), resp)
 }
 
 // 2. 钉钉机器人
@@ -81,7 +162,7 @@ async function sendFeishu(title, content, key) {
       content: { text: `${title}\n\n${content}` },
     }),
   })
-  return resp.ok
+  return checkBusinessOk('feishu', await readJson(resp), resp)
 }
 
 // 4. 云湖机器人
@@ -94,7 +175,7 @@ async function sendYunhu(title, content, key) {
       msg: { text: `${title}\n\n${content}` },
     }),
   })
-  return resp.ok
+  return checkBusinessOk('yunhu', await readJson(resp), resp)
 }
 
 // 5. Server酱
@@ -105,7 +186,7 @@ async function sendServerChan(title, content, sendkey) {
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ title, desp: content }),
   })
-  return resp.ok
+  return checkBusinessOk('serverchan', await readJson(resp), resp)
 }
 
 // 6. PushPlus
@@ -118,7 +199,7 @@ async function sendPushPlus(title, content, token, topic) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  return resp.ok
+  return checkBusinessOk('pushplus', await readJson(resp), resp)
 }
 
 // 7. Telegram Bot
@@ -133,7 +214,13 @@ async function sendTelegram(title, content, botToken, chatId) {
       parse_mode: 'Markdown',
     }),
   })
-  return resp.ok
+  // Telegram 失败时返回 {"ok":false,"description":"..."}，HTTP 状态也可能是 4xx
+  const data = await readJson(resp)
+  if (!resp.ok || (data && data.ok === false)) {
+    printRed(`Telegram 发送失败: ${data?.description || `HTTP ${resp.status}`}`)
+    return false
+  }
+  return true
 }
 
 // 8. Bark (iOS 推送)
@@ -386,29 +473,40 @@ async function sendNotify(title, content) {
   }
 
   if (channels.length === 0) {
-    return
+    // 不再静默返回：新 fork 用户根本不知道通知是空的，
+    // 一旦签到出问题就只能靠人去翻 Actions 日志。
+    printYellow('未配置任何通知渠道（BARK_KEY / TG_BOT_TOKEN / SERVERCHAN_SENDKEY 等），本次结果不会推送')
+    return { configured: false, success: 0, fail: 0 }
   }
 
   printYellow(`正在发送通知到 ${channels.length} 个渠道...`)
+  // 保留渠道名：原实现在渠道抛异常时用「未知」，导致无法定位是哪个渠道坏了
   const results = await Promise.allSettled(channels.map(async (ch) => {
-    const ok = await ch.fn()
+    const ok = await withTimeout(Promise.resolve().then(() => ch.fn()))
     return { name: ch.name, ok }
   }))
 
   let success = 0
   let fail = 0
-  for (const r of results) {
+  const failedNames = []
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i]
     if (r.status === 'fulfilled' && r.value.ok) {
       printGreen(`  ✓ ${r.value.name} 发送成功`)
       success++
     } else {
-      const name = r.status === 'fulfilled' ? r.value.name : '未知'
-      const reason = r.status === 'rejected' ? r.reason?.message : 'HTTP错误'
+      const name = r.status === 'fulfilled' ? r.value.name : channels[i].name
+      const reason = r.status === 'rejected'
+        ? (r.reason?.message || String(r.reason))
+        : '渠道返回业务失败'
       printRed(`  ✗ ${name} 发送失败: ${reason}`)
+      failedNames.push(name)
       fail++
     }
   }
   printYellow(`通知发送完成: ${success} 成功, ${fail} 失败`)
+  if (fail > 0) printRed(`  失败渠道: ${failedNames.join('、')}`)
+  return { configured: true, success, fail, failedNames }
 }
 
 export { sendNotify }
