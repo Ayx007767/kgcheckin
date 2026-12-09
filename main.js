@@ -4,6 +4,39 @@ import { maskDisplayName, maskIdentifier, sanitizeForLog, summarizeResponse } fr
 import { sendNotify } from "./utils/notify.js";
 import { close_api, delay, send, startService, waitForApi } from "./utils/utils.js";
 
+/**
+ * 尝试用 login_by_token 为单个账号换发新 token（酷狗登录态自愈）。
+ *
+ * 背景：酷狗登录 token 有有效期，且失效后签到接口一律返回 20018「登录信息失效」。
+ * 原实现只在「周日」调用 /login/token 续期，且只在续期成功时才算数——一旦 token
+ * 在非周日失效，就只能等用户手工重新扫码登录，签到会连续失败到下次手工登录为止。
+ * 这里把续期能力下沉为：任何时候发现登录态失效都先尝试自动续期，续期成功即写回
+ * secret 并继续当天签到，避免「一失效就连续失败 17 天」。
+ *
+ * @param {{ userid: string, token: string }} user 需要续期的账号（原地更新 token）
+ * @returns {Promise<boolean>} 是否成功换到新 token
+ */
+async function refreshUserToken(user) {
+  try {
+    const headers = { 'cookie': 'token=' + user.token + '; userid=' + user.userid }
+    const res = await send(`/login/token?timestrap=${Date.now()}`, "POST", headers)
+    if (res?.status === 1 && res?.data?.token) {
+      if (res.data.token !== user.token) {
+        user.token = res.data.token
+        printGreen(`账号 ${maskIdentifier(user.userid)} 已自动续期 token`)
+        return true
+      }
+      // 接口返回同一个 token：说明当前 token 仍有效，无需变更
+      return true
+    }
+    // 续期失败：把真实原因打出来，便于区分「token 彻底失效需重新登录」与「接口异常」
+    printYellow(`账号 ${maskIdentifier(user.userid)} 自动续期失败: ${JSON.stringify(summarizeResponse(res))}`)
+  } catch (err) {
+    printYellow(`账号 ${maskIdentifier(user.userid)} 自动续期异常: ${err && err.message ? err.message : String(err)}`)
+  }
+  return false
+}
+
 async function main() {
 
   const USERINFO = process.env.USERINFO
@@ -44,24 +77,38 @@ async function main() {
       // 不影响其余账号继续执行，也保证后续通知与 secret 刷新一定能触发。
       try {
         let headers = { 'cookie': 'token=' + user.token + '; userid=' + user.userid }
-        const userDetail = await send(`/user/detail?timestrap=${Date.now()}`, "GET", headers)
+        let userDetail = await send(`/user/detail?timestrap=${Date.now()}`, "GET", headers)
         if (userDetail?.data?.nickname == null) {
+          // 登录态失效（酷狗 20017/20018）：先尝试用 login_by_token 换发新 token，
+          // 成功则就地修复并继续签到；失败才判定账号需要重新登录。
           const safeUserId = maskIdentifier(user.userid)
-          printRed(`token过期或账号不存在, userid: ${safeUserId}`)
-          errorMsg[safeUserId] = {
-            msg: `token过期或账号不存在, userid: ${safeUserId}`,
-            data: summarizeResponse(userDetail)
+          printYellow(`账号 ${safeUserId} 登录态失效，尝试自动续期 token...`)
+          const refreshed = await refreshUserToken(user)
+          if (refreshed) {
+            // 续期成功：把新 token 标记为待写回 secret，否则本次续期只活在内存里，
+            // 下一次运行又会用旧 token 再次失败。
+            needRefresh = true
+            headers = { 'cookie': 'token=' + user.token + '; userid=' + user.userid }
+            userDetail = await send(`/user/detail?timestrap=${Date.now()}`, "GET", headers)
           }
-          notifyResults.push({
-            nickname: safeUserId,
-            status: '失败',
-            listen: '账号不存在',
-            vipClaim: '0/8',
-            vipExpiry: '未知',
-            error: 'token过期或账号不存在'
-          })
-          hasError = true
-          continue
+          if (userDetail?.data?.nickname == null) {
+            printRed(`token过期或账号不存在, userid: ${safeUserId}`)
+            printRed('  ↳ 该账号需要重新登录：请运行 Actions「二维码登录」重新扫码（append_user 选「否」以替换旧账号）。')
+            errorMsg[safeUserId] = {
+              msg: `token过期或账号不存在, userid: ${safeUserId}`,
+              data: summarizeResponse(userDetail)
+            }
+            notifyResults.push({
+              nickname: safeUserId,
+              status: '失败',
+              listen: '账号不存在',
+              vipClaim: '0/8',
+              vipExpiry: '未知',
+              error: 'token过期或账号不存在，需要重新登录'
+            })
+            hasError = true
+            continue
+          }
         }
         const safeNickname = maskDisplayName(userDetail.data.nickname)
         printMagenta(`账号 ${safeNickname} 开始领取VIP...`)
