@@ -2,14 +2,19 @@ name: 签到
 on:
   workflow_dispatch:
   schedule:
-    - cron: "3 16 * * *"
+    # 北京时间 01:10（UTC 17:10）。README 承诺此时段，
+    # 目的是抢在 APP 内手动领取当天青春版 VIP 名额之前。
+    # 注意：上游 2026-12-09 的「chore: 杂项」把它改成了 "3 16 * * *"（北京 00:03），
+    # 属误改，这里改回。
+    - cron: "10 17 * * *"
 permissions:
   contents: read
-  actions: write
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 单账号约 5-7 分钟（含 7×30s 领取间隔与冷启动），多账号按 3.6 分钟/账号线性叠加。
+    # 30 分钟对 7 个账号就贴线；且一旦被 kill，续期到的新 token 来不及写回 secret。
+    timeout-minutes: 45
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -19,6 +24,18 @@ jobs:
           node-version: 24
           cache: "npm"
           cache-dependency-path: ./api/package-lock.json
+      - name: 检查 GitHub CLI
+        # 本工作流每天都要用 gh secret set 写回续期后的 token，
+        # 是唯一真正硬依赖 gh 的流程；ubuntu-latest 通常自带，这里做幂等兜底。
+        run: |
+          if ! command -v gh >/dev/null 2>&1; then
+            curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg
+            sudo chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
+            sudo apt update
+            sudo apt install gh -y
+          fi
+          gh --version
       - name: 缓存依赖
         id: cache-npm
         uses: actions/cache@v4
