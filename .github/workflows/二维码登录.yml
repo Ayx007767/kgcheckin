@@ -64,22 +64,6 @@ jobs:
         run: npm run install
         if: ${{ steps.cache-npm.outputs.cache-hit != 'true' }}
 
-      # ═══ 预检：确认 PAT 真的能写入本仓库 secret ═══
-      # 否则扫码登录会「看起来成功」，但新 token 没落库，下次签到继续用旧 token。
-      - name: 预检 PAT 写入权限
-        env:
-          GH_TOKEN: ${{ secrets.PAT }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::error::❌ 未配置 Secret PAT，无法写入 USERINFO"
-            echo "请在 Settings → Secrets and variables → Actions 添加 PAT（对本仓库有 Secrets:write 权限）"
-            exit 1
-          fi
-          gh api "repos/$GITHUB_REPOSITORY/actions/secrets/public-key" >/dev/null \
-            && echo "✅ PAT 可用，具备 secret 写入权限" \
-            || { echo "::error::❌ PAT 鉴权失败（可能是 token 失效或缺少 Secrets:write 权限）"; exit 1; }
-
       # ════════════════════════════════════════════
       #   步骤一：生成二维码 → PNG + Summary + HTML 登录页
       #   ✅ 完成后立即结束 step（process.exit(0) 保证干净退出）

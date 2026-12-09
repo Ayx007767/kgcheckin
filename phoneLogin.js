@@ -1,5 +1,6 @@
 import { printGreen, printRed, printYellow } from "./utils/colorOut.js";
 import { sanitizeForLog, summarizeResponse } from "./utils/safeLog.js";
+import { assertSecretWriteAccess } from "./utils/githubSecrets.js";
 import { upsertUser, saveUserinfo } from "./utils/userinfo.js";
 import { close_api, delay, send, startService, waitForApi } from "./utils/utils.js";
 
@@ -15,6 +16,9 @@ async function login() {
   if (!phone || !code) {
     throw new Error("未配置")
   }
+
+  // 预检 PAT 是否真能写入 secret，避免登录成功但 token 没落库
+  assertSecretWriteAccess()
   // 启动服务并等待就绪（避免冷启动竞态）
   const api = startService()
   try {

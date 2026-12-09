@@ -100,11 +100,13 @@ async function main() {
     assert.ok(gs.includes('actions/secrets/public-key'), '应调用 public-key 校验端点')
   })
 
-  await check('场景7: 二维码登录工作流含 PAT 预检且早于生成二维码', () => {
-    const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', '二维码登录.yml'), 'utf8')
-    assert.ok(wf.includes('预检 PAT 写入权限'), '应含预检步骤')
-    assert.ok(wf.indexOf('预检 PAT 写入权限') < wf.indexOf('生成二维码图片与HTML登录页'),
-      '预检应在生成二维码之前')
+  await check('场景7: 二维码登录在生成二维码前做 PAT 预检', () => {
+    const qr = fs.readFileSync(path.join(ROOT, 'qrcodeLogin.js'), 'utf8')
+    assert.ok(qr.includes('assertSecretWriteAccess'), 'qrcodeLogin 应做 PAT 预检')
+    assert.ok(qr.indexOf('assertSecretWriteAccess()') < qr.indexOf('startService()'),
+      '预检应早于启动 API 服务/生成二维码')
+    const pl = fs.readFileSync(path.join(ROOT, 'phoneLogin.js'), 'utf8')
+    assert.ok(pl.includes('assertSecretWriteAccess'), 'phoneLogin 也应做 PAT 预检')
   })
 
   await check('场景8: main.js 失效分支调用 refreshUserToken 并标记 needRefresh', () => {

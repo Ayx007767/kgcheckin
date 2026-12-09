@@ -2,7 +2,8 @@ import { createRequire } from 'module'
 import fs from 'node:fs'
 import { close_api, delay, send, startService, waitForApi } from "./utils/utils.js";
 import { printGreen, printMagenta, printRed, printYellow } from "./utils/colorOut.js";
-import { summarizeResponse } from "./utils/safeLog.js";
+import { sanitizeForLog, summarizeResponse } from "./utils/safeLog.js";
+import { assertSecretWriteAccess } from "./utils/githubSecrets.js";
 import { upsertUser, saveUserinfo } from "./utils/userinfo.js";
 
 const require = createRequire(import.meta.url)
@@ -141,6 +142,19 @@ function resolveNumber() {
  * step 结束后 Release 直链即可使用，用户浏览器打开直接扫码。
  */
 async function genMode() {
+  // 预检：在生成二维码之前先确认 PAT 真能写入 Actions Secret。
+  // 否则用户扫完码才发现 token 没落库（本次故障的直接原因：仓库 PAT 已失效，
+  // 扫码显示「登录成功」但新 token 根本没写进 USERINFO，下次签到继续用旧 token）。
+  try {
+    assertSecretWriteAccess()
+    printGreen('PAT 校验通过，具备 secret 写入权限')
+  } catch (e) {
+    printRed('PAT 校验失败，已中止生成二维码：')
+    console.dir(sanitizeForLog({ message: e.message }), { depth: null })
+    appendSummary(`## ❌ PAT 校验失败\n\n无法写入 secret \`USERINFO\`，已中止二维码生成。\n\n\`\`\`\n${e.message}\n\`\`\``)
+    throw e
+  }
+
   const api = startService()
   try {
     await waitForApi()
