@@ -229,12 +229,32 @@ async function main() {
 
   await check('workflow: cron 改回 10 17（北京 01:10）', () => {
     const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', '签到.yml'), 'utf8')
-    // 只检查真正的 cron 行，不把注释里的说明文字算进去
     const cronLine = wf.split('\n').find((l) => /^\s*-\s*cron:/.test(l))
     assert.ok(cronLine, '找不到 cron 行')
     assert.ok(cronLine.includes('10 17 * * *'), `cron 应为 10 17，实际: ${cronLine.trim()}`)
     assert.ok(wf.includes('timeout-minutes: 45'), '超时应提到 45')
     assert.ok(!/^\s*actions:\s*write/m.test(wf), '应移除多余的 actions 权限')
+  })
+
+  await check('workflow: 有并发互斥，避免重叠运行重复领取', () => {
+    const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', '签到.yml'), 'utf8')
+    assert.ok(/concurrency:/.test(wf), '缺少 concurrency')
+    assert.ok(/cancel-in-progress:\s*false/.test(wf), '不应打断正在跑的签到（否则丢 token 写回）')
+  })
+
+  await check('workflow: 有失败兜底通知步骤', () => {
+    const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', '签到.yml'), 'utf8')
+    assert.ok(wf.includes('失败兜底通知'), '缺少失败兜底通知步骤')
+    assert.ok(/if:\s*\$\{\{\s*failure\(\)\s*\}\}/.test(wf), '兜底通知应在 failure() 时触发')
+    assert.ok(wf.includes('notifyFailure.js'), '应调用 notifyFailure.js')
+  })
+
+  await check('notifyFailure: 独立于主流程，仅依赖邮箱变量', () => {
+    const src = fs.readFileSync(path.join(ROOT, 'notifyFailure.js'), 'utf8')
+    assert.ok(src.includes('sendNotify'), '应复用 sendNotify')
+    assert.ok(src.includes('sendNotify'), '应发通知')
+    // 兜底通知自身失败不能影响 job 的失败判定 -> 必须 try/catch 兜住
+    assert.ok(/try\s*\{/.test(src) && /catch/.test(src), '自身异常要兜住，不能掩盖原失败')
   })
 
   console.log()

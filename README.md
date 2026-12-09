@@ -83,6 +83,25 @@ GitHub Actions 实现 `酷狗概念VIP` 自动签到，每天领取总计 `两�
 
    通知内容包含：运行日期、账号数量、成功/失败统计、各账号听歌领取状态、VIP 领取次数、VIP 到期时间、错误信息等。
 
+   > [!important]
+   > **强烈建议至少配置一个通知渠道。** 不配的话，签到失败时你**收不到任何提醒**——只能在 Actions 页面看到一次红色叉号。本项目曾因未配通知，连续 17 天签到失败而无人察觉。
+
+   **QQ 邮箱最简配置示例**（5 个 Secret）：
+
+   | Secret 名 | 值 |
+   |----------|---|
+   | `MAIL_HOST` | `smtp.qq.com` |
+   | `MAIL_PORT` | `465` |
+   | `MAIL_USER` | 你的 QQ 邮箱，如 `123@qq.com` |
+   | `MAIL_PASS` | **16 位授权码**（不是 QQ 登录密码） |
+   | `MAIL_TO` | 收件邮箱，可与 `MAIL_USER` 相同 |
+
+   授权码获取：QQ 邮箱 → 设置 → 账号 → 开启「IMAP/SMTP 服务」→ 按提示用手机发短信 → 得到 16 位授权码（只显示一次，请保存）。
+
+   另外，若签到在主流程中途异常（USERINFO 缺失、本地 API 起不来、token 彻底失效），
+   工作流末尾有一个 `if: failure()` 的兜底通知步骤，会独立再发一封失败邮件，
+   保证「失败必达」。
+
 API源代码来自 [MakcRe/KuGouMusicApi](https://github.com/MakcRe/KuGouMusicApi) ~~图省事直接搬来~~
 
 ## 令牌（Token）机制说明

@@ -12,6 +12,12 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
+    # 并发互斥：定时任务与手动触发若重叠，会重复领取并重复推送通知。
+    # cancel-in-progress: false 表示新任务排队等待，不打断正在跑的签到
+    # （签到中途被 kill 会导致续期到的新 token 来不及写回 secret）。
+    concurrency:
+      group: checkin
+      cancel-in-progress: false
     # 单账号约 5-7 分钟（含 7×30s 领取间隔与冷启动），多账号按 3.6 分钟/账号线性叠加。
     # 30 分钟对 7 个账号就贴线；且一旦被 kill，续期到的新 token 来不及写回 secret。
     timeout-minutes: 45
@@ -67,6 +73,21 @@ jobs:
           BARK_KEY: ${{ secrets.BARK_KEY }}
           BARK_GROUP: ${{ secrets.BARK_GROUP }}
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          MAIL_HOST: ${{ secrets.MAIL_HOST }}
+          MAIL_PORT: ${{ secrets.MAIL_PORT }}
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_PASS: ${{ secrets.MAIL_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+
+      # 失败兜底通知：主流程可能在 sendNotify 之前就抛错
+      # （USERINFO 缺失、API 起不来、token 彻底失效），那时一条通知都发不出。
+      # 这一步独立跑，只依赖邮箱环境变量，保证「失败必达」。
+      - name: 失败兜底通知
+        if: ${{ failure() }}
+        run: node notifyFailure.js
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
           MAIL_HOST: ${{ secrets.MAIL_HOST }}
           MAIL_PORT: ${{ secrets.MAIL_PORT }}
           MAIL_USER: ${{ secrets.MAIL_USER }}
