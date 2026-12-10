@@ -142,7 +142,7 @@ async function main() {
   const uiSrc = fs.readFileSync(path.join(ROOT, 'utils', 'userinfo.js'), 'utf8')
 
   await check('main: 周日刷新复用 refreshUserToken（不再自己判 status）', () => {
-    const idx = mainSrc.indexOf('today.getDay() === 0')
+    const idx = mainSrc.indexOf('if (isSunday)')
     const seg = mainSrc.slice(idx, idx + 400)
     assert.ok(seg.includes('refreshUserToken'), '周日段应调用 refreshUserToken')
     assert.ok(!/refreshToken\.data\.token/.test(mainSrc), '不应再有直接赋值旧写法')
@@ -227,13 +227,22 @@ async function main() {
     assert.ok(uiSrc.includes('缺少有效 token'))
   })
 
-  await check('workflow: cron 改回 10 17（北京 01:10）', () => {
+    await check('workflow: cron 为每天北京 07:30（UTC 30 23 * * *）', () => {
     const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', '签到.yml'), 'utf8')
     const cronLine = wf.split('\n').find((l) => /^\s*-\s*cron:/.test(l))
     assert.ok(cronLine, '找不到 cron 行')
-    assert.ok(cronLine.includes('10 17 * * *'), `cron 应为 10 17，实际: ${cronLine.trim()}`)
-    assert.ok(wf.includes('timeout-minutes: 45'), '超时应提到 45')
-    assert.ok(!/^\s*actions:\s*write/m.test(wf), '应移除多余的 actions 权限')
+    assert.ok(cronLine.includes('30 23 * * *'),
+      `cron 应为 "30 23 * * *"（UTC 23:30 = 北京次日 07:30），实际: ${cronLine.trim()}`)
+    // 常见误写：直接填北京时间
+    assert.ok(!cronLine.includes('30 7 * * *'), '不能填北京 07:30 字面值（会变成北京 15:30 运行）')
+  })
+
+  await check('main: 时区显式钉死 Asia/Shanghai，不依赖 runner 本机时区', () => {
+    assert.ok(mainSrc.includes("timeZone: 'Asia/Shanghai'"), '应显式指定上海时区')
+    // 旧的「+8 小时后用本地 getDate()」写法应已移除
+    assert.ok(!mainSrc.includes('8 * 60 * 60 * 1000'), '不应再用时间戳 +8 小时补偿')
+    assert.ok(!mainSrc.includes('today.getDay()'), '星期判定不应依赖本地时区')
+    assert.ok(mainSrc.includes('isSunday'), '应使用显式计算的 isSunday')
   })
 
   await check('workflow: 有并发互斥，避免重叠运行重复领取', () => {

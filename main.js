@@ -111,14 +111,27 @@ async function main() {
     throw e
   }
 
-  const today = new Date();
-  // 服务器时间比国内慢8小时
-  today.setTime(today.getTime() + 8 * 60 * 60 * 1000)
-  //日期
-  const DD = String(today.getDate()).padStart(2, '0'); // 获取日
-  const MM = String(today.getMonth() + 1).padStart(2, '0'); //获取月份，1 月为 0
-  const yyyy = today.getFullYear(); // 获取年份
-  const date = yyyy + '-' + MM + '-' + DD
+  // 固定按上海时区取日期与星期。
+  // 原实现是「把时间戳 +8 小时后用 getDate()/getDay()」，这依赖 runner 本机时区为 UTC：
+  // 一旦运行环境时区不是 UTC（本地跑、自建 runner、或 GitHub 改默认时区），
+  // 8 小时会被重复补偿，日期与「是否周日」都会算错，导致周日 token 刷新错位。
+  // 这里改用 Intl 显式指定 Asia/Shanghai，与运行环境时区解耦。
+  const tzParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'short',
+  }).formatToParts(new Date())
+  const tzGet = (type) => tzParts.find((p) => p.type === type)?.value
+  const yyyy = tzGet('year')
+  const MM = tzGet('month')
+  const DD = tzGet('day')
+  const date = `${yyyy}-${MM}-${DD}`
+  // 星期：Intl 英文缩写 -> 0-6（Sun=0），与 getDay() 语义一致
+  const WEEKDAY = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }
+  const weekday = WEEKDAY[tzGet('weekday')]
+  const isSunday = weekday === 0
 
   const errorMsg = {}
   // 通知结果收集
@@ -185,7 +198,7 @@ async function main() {
         // 一旦接口返回 status=1 但没有 token，会把 user.token 写成 undefined，
         // 后续所有请求都变成 token=undefined，且 JSON 序列化时 token 键被丢弃，
         // 账号从此永久失去 token（只能重新扫码）。
-        if (today.getDay() === 0) {
+        if (isSunday) {
           const result = await refreshUserToken(user)
           if (result === 'rotated') {
             needRefresh = true
