@@ -46,7 +46,7 @@ function loadMainFns(names) {
   )
 }
 
-const mkFns = async (sendImpl) => loadMainFns(['isLoginExpired', 'refreshUserToken', 'assertUserinfoValid'])(
+const mkFns = async (sendImpl) => loadMainFns(['isLoginExpired', 'refreshUserToken', 'assertUserinfoValid', 'isAccountAlreadyDone'])(
   sendImpl,
   () => {}, () => {}, () => {}, () => {}, () => {},
   (v) => String(v), (v) => String(v), (r) => r
@@ -132,6 +132,20 @@ async function main() {
   await check('assertUserinfoValid: 正常账号通过', async () => {
     const { assertUserinfoValid } = await mkFns(async () => ({}))
     assertUserinfoValid([{ userid: 'u1', token: 'abc' }])
+  })
+
+  // ---------- isAccountAlreadyDone：同日重复触发判定 ----------
+  await check('isAccountAlreadyDone: 今日已领取 + 首次 VIP 即额度用光 -> 重复触发', async () => {
+    const { isAccountAlreadyDone } = await mkFns(async () => ({}))
+    assert.equal(isAccountAlreadyDone('今日已领取', 0, 'quota'), true)
+  })
+
+  await check('isAccountAlreadyDone: 有领取成功/出错/听歌成功都不算重复', async () => {
+    const { isAccountAlreadyDone } = await mkFns(async () => ({}))
+    assert.equal(isAccountAlreadyDone('成功', 0, 'quota'), false)
+    assert.equal(isAccountAlreadyDone('今日已领取', 1, 'quota'), false)
+    assert.equal(isAccountAlreadyDone('今日已领取', 0, 'error'), false)
+    assert.equal(isAccountAlreadyDone('今日已领取', 0, 'done'), false)
   })
 
   // ---------- 源码级断言：确保关键修复没有被回退 ----------
@@ -227,14 +241,25 @@ async function main() {
     assert.ok(uiSrc.includes('缺少有效 token'))
   })
 
-    await check('workflow: cron 为每天北京 07:30（UTC 30 23 * * *）', () => {
+  await check('workflow: cron 为北京 00:35 / 01:35 两个凌晨兜底时段', () => {
     const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', '签到.yml'), 'utf8')
-    const cronLine = wf.split('\n').find((l) => /^\s*-\s*cron:/.test(l))
-    assert.ok(cronLine, '找不到 cron 行')
-    assert.ok(cronLine.includes('30 23 * * *'),
-      `cron 应为 "30 23 * * *"（UTC 23:30 = 北京次日 07:30），实际: ${cronLine.trim()}`)
-    // 常见误写：直接填北京时间
-    assert.ok(!cronLine.includes('30 7 * * *'), '不能填北京 07:30 字面值（会变成北京 15:30 运行）')
+    const entries = [...wf.matchAll(/- cron:\s*["']([^"']+)["']\s*\n\s*timezone:\s*["']([^"']+)["']/g)]
+      .map(m => ({ cron: m[1].trim(), tz: m[2].trim() }))
+    assert.equal(entries.length, 2, `应有 2 个带 timezone 的 cron，实际: ${JSON.stringify(entries)}`)
+    assert.deepEqual(entries.map(e => e.cron), ['35 0 * * *', '35 1 * * *'])
+    assert.ok(entries.every(e => e.tz === 'Asia/Shanghai'), '时区应显式指定 Asia/Shanghai')
+    // 旧配置：北京 07:30 的 UTC 写法 / 字面写法都容易让延迟跨天，不应再出现
+    assert.ok(!wf.includes('30 23 * * *'), '不应再保留旧的 07:30 定时')
+    assert.ok(!wf.includes('30 7 * * *'), '不能填北京 07:30 字面值（会变成北京 15:30 运行）')
+  })
+
+  await check('main: 全部账号均已领取时跳过重复通知，异常时不静默', () => {
+    assert.ok(mainSrc.includes('isAccountAlreadyDone'), '应有重复触发判定')
+    assert.ok(mainSrc.includes('allAlreadyDone'), '应检测全部账号已领取')
+    assert.ok(mainSrc.includes('跳过重复通知'), '应跳过重复通知')
+    const idx = mainSrc.indexOf('const allAlreadyDone')
+    const seg = mainSrc.slice(idx, idx + 260)
+    assert.ok(seg.includes('!hasError') && seg.includes('!secretError'), '异常时不能静默')
   })
 
   await check('main: 时区显式钉死 Asia/Shanghai，不依赖 runner 本机时区', () => {
