@@ -84,6 +84,20 @@ function assertUserinfoValid(userinfo) {
   }
 }
 
+/**
+ * 判定某账号本次是否只是「今日已全部领完」的重复触发。
+ * 条件必须同时满足：听歌接口返回 130012（今日已领取），且第一次 VIP 领取就返回
+ * 30002（今天次数已用光），全程没有一次领取成功。
+ * 只要还有领取成功或出现错误，就不能当成重复触发。
+ * @param {string} listenStatus
+ * @param {number} claimCount
+ * @param {string} claimBreakReason
+ * @returns {boolean}
+ */
+function isAccountAlreadyDone(listenStatus, claimCount, claimBreakReason) {
+  return listenStatus === '今日已领取' && claimCount === 0 && claimBreakReason === 'quota'
+}
+
 async function main() {
 
   const USERINFO = process.env.USERINFO
@@ -279,13 +293,15 @@ async function main() {
         if (claimBreakReason === 'quota') claimText += '（今日额度已用尽）'
         if (claimBreakReason === 'error') claimText += `（第 ${claimAttempts} 次报错后中断）`
 
+        const alreadyDone = isAccountAlreadyDone(listenStatus, claimCount, claimBreakReason)
         notifyResults.push({
           nickname: safeNickname,
           status: accountStatus,
           listen: listenStatus,
           vipClaim: claimText,
           vipExpiry,
-          error: claimBreakReason === 'error' ? '领取中断' : ''
+          error: claimBreakReason === 'error' ? '领取中断' : '',
+          alreadyDone
         })
       } catch (err) {
         const safeUserId = maskIdentifier(user.userid || '未知')
@@ -332,43 +348,56 @@ async function main() {
     }
   }
 
-  // 构建通知内容（放在 secret 更新之后、错误抛出之前，确保始终执行）
-  // 标题以「是否有失败项」为准，而不是只看 hasError，避免 30002/额度类
-  // 中性情况与错误判定分叉导致标题与正文自相矛盾。
-  const hasFailure = hasError || notifyResults.some(r => r.status !== '成功')
-  const title = `酷狗签到${hasFailure ? '异常' : '成功'} ${date}`
-  let content = `📅 日期: ${date}\n`
-  content += `📊 账号数: ${notifyResults.length}\n`
-  const successCount = notifyResults.filter(r => r.status === '成功').length
-  const failCount = notifyResults.length - successCount
-  content += `✅ 成功: ${successCount}  ❌ 失败: ${failCount}\n`
+  // 同日重复触发去重：每天配置了多个兜底定时，若本日所有账号都只是
+  // 「今日已领取 + 次数已用光」，说明当天第一次运行已经把签到做完；
+  // 此时跳过重复通知，避免一天收到多封 0/8 的重复邮件。
+  // 只有全部账号都干净地已领取、没有错误且 token 写回无异常时才静默，
+  // 任何失败或异常仍会照常发送通知。
+  const allAlreadyDone = !hasError && !secretError && notifyResults.length > 0 &&
+    notifyResults.every(r => r.alreadyDone === true)
 
-  for (const r of notifyResults) {
-    content += `\n【${r.nickname}】\n`
-    content += `  🎵 听歌领取: ${r.listen}\n`
-    content += `  🎁 VIP领取: ${r.vipClaim} 次\n`
-    content += `  ⏰ VIP到期: ${r.vipExpiry}\n`
-    if (r.error) {
-      content += `  ⚠️ 错误: ${r.error}\n`
-    }
-  }
-
-  if (secretError) {
-    content += `\n⚠️ token 写回失败: ${secretError.message}\n`
-  }
-
-  // 发送通知（确保即使 secret 更新失败也能发出）
   let notifyError = null
-  try {
-    const r = await sendNotify(title, content)
-    if (r && r.configured === false) {
-      printYellow("未配置任何通知渠道，本次结果不会推送（如需告警请配置 BARK_KEY / TG_BOT_TOKEN 等）")
-    } else if (r && r.success === 0 && r.fail > 0) {
-      notifyError = new Error(`全部 ${r.fail} 个通知渠道发送失败，结果未送达`)
+  if (allAlreadyDone) {
+    printBlue(`日期：${date}`)
+    printYellow(`今日 ${notifyResults.length} 个账号均已领取过（同日兜底触发），跳过重复通知`)
+  } else {
+    // 构建通知内容（放在 secret 更新之后、错误抛出之前，确保始终执行）
+    // 标题以「是否有失败项」为准，而不是只看 hasError，避免 30002/额度类
+    // 中性情况与错误判定分叉导致标题与正文自相矛盾。
+    const hasFailure = hasError || notifyResults.some(r => r.status !== '成功')
+    const title = `酷狗签到${hasFailure ? '异常' : '成功'} ${date}`
+    let content = `📅 日期: ${date}\n`
+    content += `📊 账号数: ${notifyResults.length}\n`
+    const successCount = notifyResults.filter(r => r.status === '成功').length
+    const failCount = notifyResults.length - successCount
+    content += `✅ 成功: ${successCount}  ❌ 失败: ${failCount}\n`
+
+    for (const r of notifyResults) {
+      content += `\n【${r.nickname}】\n`
+      content += `  🎵 听歌领取: ${r.listen}\n`
+      content += `  🎁 VIP领取: ${r.vipClaim} 次\n`
+      content += `  ⏰ VIP到期: ${r.vipExpiry}\n`
+      if (r.error) {
+        content += `  ⚠️ 错误: ${r.error}\n`
+      }
     }
-  } catch (e) {
-    printYellow(`通知发送异常: ${e.message}`)
-    notifyError = new Error(`通知发送异常: ${e.message}`)
+
+    if (secretError) {
+      content += `\n⚠️ token 写回失败: ${secretError.message}\n`
+    }
+
+    // 发送通知（确保即使 secret 更新失败也能发出）
+    try {
+      const r = await sendNotify(title, content)
+      if (r && r.configured === false) {
+        printYellow("未配置任何通知渠道，本次结果不会推送（如需告警请配置 BARK_KEY / TG_BOT_TOKEN 等）")
+      } else if (r && r.success === 0 && r.fail > 0) {
+        notifyError = new Error(`全部 ${r.fail} 个通知渠道发送失败，结果未送达`)
+      }
+    } catch (e) {
+      printYellow(`通知发送异常: ${e.message}`)
+      notifyError = new Error(`通知发送异常: ${e.message}`)
+    }
   }
 
   if (Object.keys(errorMsg).length > 0) {
