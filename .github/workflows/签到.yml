@@ -2,10 +2,26 @@ name: 签到
 on:
   workflow_dispatch:
   schedule:
-    # 每天北京时间 01:10（凌晨）自动签到，抢在 APP 内手动领取当天青春版 VIP 名额之前。
-    # GitHub Actions 的 cron 默认按 UTC 时间：UTC 前一日 17:10 = 北京时间次日 01:10。
-    # 不写 timezone 字段，按 GitHub 默认的 UTC 时间走。
-    - cron: "10 17 * * *"
+    # 为什么不是早上 07:30：GitHub 托管 runner 的 schedule 是「尽力而为」，
+    # 实测延迟很大。本仓库 2026-08~12 的 124 次定时运行，相对设定时刻延迟
+    # 约 2.6~21.2 小时（平台调度排队，不是 cron 写错，调 cron 也压不下去）。
+    #
+    # 只要延迟跨过北京时间 0 点，这次运行就会把「第二天」的签到提前做掉，
+    # 导致前一天漏签：2026-12-15 的 07:30 任务延迟 17.4 小时，直到 12-16 00:55
+    # 才运行，把 12-16 的 8 次领取全部用完，12-15 当天直接漏签。
+    #
+    # 修复：把定时贴到北京时间凌晨，给延迟留出接近 24 小时的同日余量。
+    # 按历史最大延迟 21.2 小时计算：
+    #   00:35 触发 + 21.2h = 当日 21:47，不跨天
+    #   01:35 触发 + 21.2h = 当日 22:47，不跨天
+    # 两个时段互为兜底，防止单次 schedule 事件被平台丢弃；当天第一次跑完后，
+    # 后面的重复触发会被 main.js 识别为「今日已领取」并跳过重复通知。
+    # 实际执行时刻仍会被平台推迟（通常在当天凌晨到傍晚），但不会再漏天。
+    # 如果必须准点运行，只能靠外部定时器调用 workflow_dispatch（见 README）。
+    - cron: "35 0 * * *"
+      timezone: "Asia/Shanghai"
+    - cron: "35 1 * * *"
+      timezone: "Asia/Shanghai"
 permissions:
   contents: read
 jobs:
@@ -22,9 +38,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: 检出仓库
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: 创建 Node 环境
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: "npm"
@@ -43,7 +59,7 @@ jobs:
           gh --version
       - name: 缓存依赖
         id: cache-npm
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ./api/node_modules
           key: ${{ runner.os }}-node-${{ hashFiles('./api/package-lock.json') }}
