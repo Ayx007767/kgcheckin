@@ -241,16 +241,13 @@ async function main() {
     assert.ok(uiSrc.includes('缺少有效 token'))
   })
 
-  await check('workflow: cron 为北京 00:35 / 01:35 两个凌晨兜底时段', () => {
+  await check('workflow: cron 为每天北京 01:10（GitHub UTC 17:10，10 17 * * *）', () => {
     const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', '签到.yml'), 'utf8')
-    const entries = [...wf.matchAll(/- cron:\s*["']([^"']+)["']\s*\n\s*timezone:\s*["']([^"']+)["']/g)]
-      .map(m => ({ cron: m[1].trim(), tz: m[2].trim() }))
-    assert.equal(entries.length, 2, `应有 2 个带 timezone 的 cron，实际: ${JSON.stringify(entries)}`)
-    assert.deepEqual(entries.map(e => e.cron), ['35 0 * * *', '35 1 * * *'])
-    assert.ok(entries.every(e => e.tz === 'Asia/Shanghai'), '时区应显式指定 Asia/Shanghai')
-    // 旧配置：北京 07:30 的 UTC 写法 / 字面写法都容易让延迟跨天，不应再出现
-    assert.ok(!wf.includes('30 23 * * *'), '不应再保留旧的 07:30 定时')
-    assert.ok(!wf.includes('30 7 * * *'), '不能填北京 07:30 字面值（会变成北京 15:30 运行）')
+    const entries = [...wf.matchAll(/-\s*cron:\s*["']([^"']+)["']/g)].map(m => m[1].trim())
+    assert.deepEqual(entries, ['10 17 * * *'])
+    assert.ok(!/^\s*timezone:/m.test(wf), '不应使用 timezone 字段，按 GitHub 默认 UTC 时间走')
+    // 常见误写：把北京时间 01:10 直接写成 10 1 * * *（会变成北京 09:10 运行）
+    assert.ok(!wf.includes('10 1 * * *'), '不能直接填北京 01:10 字面值')
   })
 
   await check('main: 全部账号均已领取时跳过重复通知，异常时不静默', () => {
